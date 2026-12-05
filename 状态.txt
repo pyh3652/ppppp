@@ -1,0 +1,17 @@
+PID 27547 segs 1231 done 71 total 49979392 tested 95396 cands 24 kept 16
+0x76001b2000 hz=0.9964 small=1.0 legal=0.9991 head=84010000000000005e01000000000000 path=[anon:partition_alloc]
+0x7400157c01 hz=0.9934 small=0.5765 legal=0.9988 head=b8020021b80200a2ce0200a3ce0200b0 path=[anon:partition_alloc]
+0x78bf3f8001 hz=0.9926 small=0.5684 legal=1.0 head=15170101010101131917150101010117 path=/kgsl-3d0 (deleted)
+0x78bf3f8000 hz=0.9925 small=0.6562 legal=1.0 head=01151701010101011319171501010101 path=/kgsl-3d0 (deleted)
+0x76001b1400 hz=0.9852 small=1.0 legal=0.9961 head=9d02000000000000d700000000000000 path=[anon:partition_alloc]
+0x76001b0400 hz=0.9702 small=0.9843 legal=0.9926 head=80616c80808080ff802b1007335a4900 path=[anon:partition_alloc]
+0x7400157801 hz=0.9543 small=0.5607 legal=0.9808 head=e80100d8e8010000e9010001e9010022 path=[anon:partition_alloc]
+0x760026c400 hz=0.94 small=0.7643 legal=0.9792 head=00000000000000009024b8587b000000 path=[anon:partition_alloc]
+0x760026c800 hz=0.9298 small=0.7996 legal=0.9759 head=00000000000000009024b8587b000000 path=[anon:partition_alloc]
+0x760026cc00 hz=0.921 small=0.7141 legal=0.9732 head=00000000000000009024b8587b000000 path=[anon:partition_alloc]
+0x76002cb400 hz=0.9148 small=0.6627 legal=0.9631 head=00000000002cd200ffffffffffd32dff path=[anon:partition_alloc]
+0x7400157401 hz=0.9148 small=0.5587 legal=0.9785 head=d1010084d1010085d1010086d101008c path=[anon:partition_alloc]
+0x76002ca000 hz=0.9062 small=0.62 legal=0.9668 head=00000000002cc800ffffffffffd337ff path=[anon:partition_alloc]
+0x76002cac00 hz=0.8995 small=0.5715 legal=0.9623 head=333a353620474d5400436f6e74656e74 path=[anon:partition_alloc]
+0x76002c9800 hz=0.8938 small=0.5551 legal=0.9663 head=323a30333a353520474d5400436f6e74 path=[anon:partition_alloc]
+0x7400157001 hz=0.8761 small=0.5567 legal=0.9777 head=1f0100e21f0100f21f0100f31f0100ff path=[anon:partition_alloc]
