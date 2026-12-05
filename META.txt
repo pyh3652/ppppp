@@ -1,0 +1,7 @@
+FILE: 弘电脑.apk
+SIZE: 121733756
+PARTS: 7
+PREFIX: apk_part_
+JOIN: cat apk_part_* > 弘电脑.apk
+ZIP1: Dump Assets.zip
+ZIP2: 源码.zip
