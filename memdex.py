@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# memdex.py  root 直读 /proc/<pid>/mem 扫 dex magic
+# memdex.py v2  root 直读 /proc/<pid>/mem 扫 dex magic
 # 不注入 agent、不开端口、不改 maps、不在目标进程加载任何 so
+# v2: 严格校验 dex header，滤掉内存里随机 dex\n035 片段导致的假 dex
 import os, re, sys, struct, hashlib, zlib, time
 
 MAGIC = b'dex\n035\x00'
 SKIP_EXT = re.compile(r'\.(so|oat|art|vdex|odex|apk|jar|ttf|otf|png|jpg|webp|xml|arsc|prof|db|bin|dat|sfs|pak|json)(\s|$)', re.I)
+MAX_METHODS = 400000
+MAX_CLASSES = 100000
+
+
+def u32(b, o):
+    return struct.unpack_from('<I', b, o)[0]
 
 
 def get_pid(pkg):
@@ -26,25 +33,61 @@ def get_pid(pkg):
 
 def uleb(b, p):
     r = s = 0
-    while p < len(b):
+    for _ in range(5):
+        if p >= len(b):
+            raise ValueError('uleb eof')
         x = b[p]
         p += 1
         r |= (x & 0x7f) << s
         if not (x & 0x80):
-            break
+            return r, p
         s += 7
-    return r, p
+    raise ValueError('uleb overflow')
+
+
+def valid_header(dex):
+    """完整 dex header 校验，拒绝内存里碰巧带 magic 的垃圾片段"""
+    n = len(dex)
+    if n < 0x70 or dex[:8] != MAGIC:
+        return False
+    fsz, hsz, endian = u32(dex, 32), u32(dex, 36), u32(dex, 40)
+    if fsz != n or hsz != 0x70 or endian != 0x12345678:
+        return False
+    if not (0x1000 <= fsz <= 64 * 1024 * 1024):
+        return False
+    map_off = u32(dex, 52)
+    if map_off and not (0x70 <= map_off <= n - 4):
+        return False
+    # (size_off, off_off, elem_size)
+    for so, oo, es in ((56, 60, 4), (64, 68, 4), (72, 76, 12),
+                       (80, 84, 8), (88, 92, 8), (96, 100, 32)):
+        sz, off = u32(dex, so), u32(dex, oo)
+        if sz > 2000000:
+            return False
+        if sz == 0:
+            continue
+        if off < 0x70 or off + sz * es > n:
+            return False
+    if u32(dex, 56) < 1 or u32(dex, 64) < 1:
+        return False
+    if u32(dex, 96) > MAX_CLASSES or u32(dex, 88) > MAX_METHODS:
+        return False
+    dsz, doff = u32(dex, 104), u32(dex, 108)
+    if doff and (doff < 0x70 or doff + dsz > n):
+        return False
+    return True
 
 
 def count_empty(dex):
-    """返回 (方法总数, code_off==0 的空体数)"""
+    """返回 (方法总数, code_off==0 的空体数)；异常返回 (-1,-1)"""
     try:
-        n_cls = struct.unpack_from('<I', dex, 96)[0]
-        off_cls = struct.unpack_from('<I', dex, 100)[0]
+        n_cls, off_cls = u32(dex, 96), u32(dex, 100)
+        if n_cls > MAX_CLASSES or off_cls + n_cls * 32 > len(dex):
+            return -1, -1
         total = empty = 0
         for i in range(n_cls):
             c = off_cls + i * 32
-            cd = struct.unpack_from('<I', dex, c + 24)[0]
+            cd = u32(dex, c + 24)
             if not cd or cd + 4 > len(dex):
                 continue
             p = cd
@@ -52,6 +95,8 @@ def count_empty(dex):
             nif, p = uleb(dex, p)
             ndm, p = uleb(dex, p)
             nvm, p = uleb(dex, p)
+            if nsf + nif + ndm + nvm > MAX_METHODS:
+                return -1, -1
             for _ in range(nsf + nif):
                 _, p = uleb(dex, p)
                 _, p = uleb(dex, p)
@@ -62,6 +107,8 @@ def count_empty(dex):
                 total += 1
                 if co == 0:
                     empty += 1
+            if total > MAX_METHODS:
+                return -1, -1
         return total, empty
     except Exception:
         return -1, -1
@@ -120,7 +167,7 @@ def fix_head(d):
 
 
 def extract(buf, base):
-    """返回 {绝对地址: 修好头的 dex 字节}"""
+    """返回 {绝对地址: 修好头的合法 dex 字节}"""
     out = {}
     pos = 0
     while True:
@@ -128,23 +175,23 @@ def extract(buf, base):
         if k < 0:
             break
         pos = k + 8
-        if k + 40 > len(buf):
+        if k + 0x70 > len(buf):
             continue
         fsz = struct.unpack_from('<I', buf, k + 32)[0]
-        hsz = struct.unpack_from('<I', buf, k + 36)[0]
-        if hsz != 0x70 or not (0x1000 <= fsz <= 64 * 1024 * 1024):
+        if not (0x1000 <= fsz <= 64 * 1024 * 1024) or k + fsz > len(buf):
             continue
-        if k + fsz > len(buf):
+        cand = buf[k:k + fsz]
+        if not valid_header(cand):
             continue
-        out[base + k] = fix_head(buf[k:k + fsz])
+        out[base + k] = fix_head(cand)
     return out
 
 
 def main():
     pkg = sys.argv[1] if len(sys.argv) > 1 else 'net.xrcloud'
     out = sys.argv[2] if len(sys.argv) > 2 else '/sdcard/Android/data/net.xrcloud/files/memdump'
-    rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 12
-    gap = float(sys.argv[4]) if len(sys.argv) > 4 else 8.0
+    rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+    gap = float(sys.argv[4]) if len(sys.argv) > 4 else 6.0
     os.makedirs(out, exist_ok=True)
     best = {}
     for r in range(1, rounds + 1):
@@ -167,27 +214,30 @@ def main():
             os.close(fd)
         except Exception:
             pass
-        cur_empty = 0
+        cur_empty = cur_total = legal = 0
         for addr, dex in hit.items():
+            total, empty = count_empty(dex)
+            if total < 0:
+                continue
+            legal += 1
+            cur_total += total
+            cur_empty += empty
             h = hashlib.sha1(dex).hexdigest()[:12]
             old = best.get(addr)
-            if old and old[3] == h:
-                cur_empty += max(old[0], 0)
-                continue
-            total, empty = count_empty(dex)
-            if old is None or (empty >= 0 and (old[0] < 0 or empty < old[0])):
+            if old is None or empty < old[0]:
                 best[addr] = (empty, total, dex, h)
                 open(os.path.join(out, 'dex_%x_%d.dex' % (addr, len(dex))), 'wb').write(dex)
-            cur_empty += max(empty, 0)
-        print('[%d/%d] pid=%d segs=%d dex=%d 空体=%d' % (r, rounds, pid, len(segs), len(hit), cur_empty), flush=True)
+        print('[%d/%d] pid=%d segs=%d 合法dex=%d 方法=%d 空体=%d' %
+              (r, rounds, pid, len(segs), legal, cur_total, cur_empty), flush=True)
         if r < rounds:
             time.sleep(gap)
     lines = ['包名: %s' % pkg, '轮数: %d' % rounds, '有效dex: %d' % len(best), '']
     tot = emp = 0
     for addr, (empty, total, dex, h) in sorted(best.items()):
-        lines.append('dex_%x_%d.dex  size=%d  sha1=%s  方法=%d  空体=%d' % (addr, len(dex), len(dex), h, total, empty))
-        tot += max(total, 0)
-        emp += max(empty, 0)
+        lines.append('dex_%x_%d.dex  size=%d  sha1=%s  方法=%d  空体=%d' %
+                     (addr, len(dex), len(dex), h, total, empty))
+        tot += total
+        emp += empty
     lines += ['', '方法合计: %d' % tot, '空体合计: %d' % emp,
               '判据: 空体接近 0 = 全量; 仍是 1464 上下 = 壳只在 ArtMethod 层回填']
     open(os.path.join(out, 'report.txt'), 'w').write('\n'.join(lines) + '\n')
