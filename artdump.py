@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-artdump.py v2 —— 360 函数抽取壳 / Android 16 / 不注入版 ArtMethod + CodeItem dump
+artdump.py v3 —— 360 函数抽取壳 / Android 16 / 不注入版 ArtMethod + CodeItem dump
 ================================================================================
-v1 的毛病：对全部匿名段做 4 字节步进扫池，纯 Python 在 1GB 内存上要几亿次
-迭代，手机上每轮几分钟，40 轮根本跑不完。v2 改成「定点读」：
+v2 的毛病：get_pid 只认「ps -A 行尾恰好等于包名」，Android 16 / HyperOS 上
+进程名常带 :remote / :service 或被截断，明明 App 开着也打印「进程不在」。
+dumpsys 的 grep 正则也过窄，Activity=0 导致不会主动拉页面。
+v3 修：
+  - get_pid：pidof -> ps -A 任意列含包名取第一个数字 PID -> pgrep 兜底
+  - get_activities：宽匹配 + cmd package resolve-activity --brief 补 launcher
+  - 进程不在时自动 monkey 拉起，不用你手点
+  - Activity 为 0 时每轮用 launcher 拉起，照样逼壳解密
 
-  1) 在 dalvik / ashmem 段前 512KB 自校准 ArtMethod 数组
-     （穷举 stride + 字段位，找 method_idx 严格 +1 的连续窗口，不写死 Android 16 偏移）
-  2) 固定 (stride, idx_field) 全段滑窗，恢复 method_idx -> 候选 code_off 字段
-  3) 对每个候选 off，在已知段基址上直接读 16 字节 code_item 头验证，
-     命中就读出 insns_size*2 的真实指令
-  4) 每轮 am start 一个 Activity 逼壳懒解密，跨轮累积命中
+核心不变：root 读 /proc/pid/mem，不注入 agent、不开端口、不加载 so。
+  1) 在 dalvik / ashmem / 匿名段前 512KB 自校准 ArtMethod 数组
+  2) 固定 (stride, idx_field) 全段滑窗恢复 method_idx -> 候选 code_off
+  3) 按 off 定点读 16 字节 code_item 头验证，命中即取真实 ins
+  4) 跨 12 轮累积，每轮拉起一个页面逼壳懒解密
 
-全程 root 读 /proc/pid/mem：不注入 agent、不开端口、不加载 so、不碰 frida 检测面。
-
-产物（out 目录）：
-  ins_records.jsonl   ★ method_idx + code_off + ins_base64 —— 回填用
-  artmethods.tsv      ArtMethod 自校准结果
-  codeitem_pool.idx   命中的真实 code_item
-  report.txt          覆盖率与判据
+产物：ins_records.jsonl / artmethods.tsv / codeitem_pool.idx / report.txt
 """
 import os, re, sys, struct, hashlib, base64, json, time, subprocess
 
@@ -41,23 +40,40 @@ def sh(cmd):
 
 
 def get_pid(pkg):
-    v = sh('pidof ' + pkg).split()
-    if v:
-        return int(v[0])
+    # 1) pidof 主进程 + 常见子进程
+    for c in ('pidof %s' % pkg, 'pidof %s:remote' % pkg, 'pidof %s:service' % pkg):
+        for v in sh(c).split():
+            try:
+                return int(v)
+            except Exception:
+                pass
+    # 2) ps -A 任意列含包名，取第一个纯数字（PID）；兼容 :remote / 截断名
     for l in sh('ps -A').decode('utf8', 'replace').splitlines():
-        if l.rstrip().endswith(pkg):
-            try: return int(l.split()[1])
-            except Exception: pass
+        if pkg in l:
+            for tok in l.split():
+                if tok.isdigit():
+                    return int(tok)
+    # 3) pgrep 兜底（排除自己是 shell 的情况靠 /proc 校验）
+    for v in sh('pgrep -f %s' % pkg).split():
+        try:
+            p = int(v)
+            cl = open('/proc/%d/cmdline' % p, 'rb').read().replace(b'\0', b' ').decode('utf8', 'replace')
+            if pkg in cl and 'pgrep' not in cl:
+                return p
+        except Exception:
+            pass
     return None
 
 
 def get_activities(pkg):
-    out = sh("dumpsys package %s | grep -oE '%s/[A-Za-z0-9_.$]+'" %
-             (pkg, re.escape(pkg)))
     acts = []
-    for l in out.decode('utf8', 'replace').splitlines():
-        a = l.strip()
-        if a and a not in acts:
+    out = sh('dumpsys package %s' % pkg).decode('utf8', 'replace')
+    for m in re.finditer(re.escape(pkg) + r'/([A-Za-z0-9_.$]+)', out):
+        a = pkg + '/' + m.group(1)
+        if a not in acts:
+            acts.append(a)
+    for a in sh('cmd package resolve-activity --brief %s' % pkg).decode('utf8', 'replace').split():
+        if '/' in a and a not in acts:
             acts.append(a)
     return acts
 
@@ -79,7 +95,6 @@ def read_maps(pid):
             continue
         if path.startswith('/system/') or path.startswith('/apex/') or path.startswith('/data/app/'):
             continue
-        # /dev/ashmem/dalvik-* 是 ART 的 dex/CodeItem 常见落点，必须保留
         segs.append((s, e, path))
     return segs
 
@@ -106,8 +121,6 @@ def read_mem(fd, start, size):
 
 
 def probe(buf):
-    """前 512KB 找 (stride, idx_field)：method_idx 严格 +1 连续 >=16。
-    同时统计哪些字段值像 dex 内偏移，作为候选 code_off 字段。"""
     lim = min(len(buf), 512 * 1024)
     res = []
     for st in STRIDES:
@@ -137,7 +150,6 @@ def probe(buf):
 
 
 def recover(buf, st, fi, offs):
-    """固定 (stride, idx_field) 全段滑窗，返回 {method_idx: [(field_idx, off)]}"""
     out = {}
     for start in range(0, st, 4):
         p = start; prev = None
@@ -154,7 +166,6 @@ def recover(buf, st, fi, offs):
 
 
 def verify_seg(b, seg_base, off_index, hits):
-    """在单个段上按已知 off 定点验证 code_item 头，命中即记录 ins"""
     n = 0
     sz = len(b)
     for off, mis in off_index.items():
@@ -178,6 +189,14 @@ def verify_seg(b, seg_base, off_index, hits):
     return n
 
 
+def launch(pkg, acts, ai):
+    if acts:
+        a = acts[ai % len(acts)]
+        sh("am start -n '%s' >/dev/null 2>&1" % a)
+    else:
+        sh("monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" % pkg)
+
+
 def main():
     pkg = sys.argv[1] if len(sys.argv) > 1 else 'net.xrcloud'
     out = sys.argv[2] if len(sys.argv) > 2 else '/sdcard/Download/artdump'
@@ -187,19 +206,22 @@ def main():
 
     acts = get_activities(pkg)
     print('[*] 可拉起 Activity: %d' % len(acts), flush=True)
-    art = {}     # method_idx -> [(field_idx, off)]
-    hits = {}    # method_idx -> (off, addr, ins)
+    art = {}
+    hits = {}
     ai = 0
     best_info = None
 
     for r in range(1, rounds + 1):
-        if acts:
-            a = acts[ai % len(acts)]
-            ai += 1
-            sh("am start -n '%s' >/dev/null 2>&1" % a)
+        launch(pkg, acts, ai)
+        ai += 1
         pid = get_pid(pkg)
         if not pid:
-            print('[%d/%d] 进程不在，点一下图标' % (r, rounds), flush=True)
+            # 自动拉起，不用你手点
+            sh("monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" % pkg)
+            time.sleep(1.5)
+            pid = get_pid(pkg)
+        if not pid:
+            print('[%d/%d] 进程确实没起来（可能被壳杀），跳本轮' % (r, rounds), flush=True)
             time.sleep(gap)
             continue
         try:
@@ -210,7 +232,6 @@ def main():
             time.sleep(gap)
             continue
 
-        # ---- 1. 自校准 ArtMethod ----
         best = None
         for s, e, path in segs:
             if e - s > 16 * 1024 * 1024:
@@ -232,7 +253,6 @@ def main():
         try: os.close(fd)
         except Exception: pass
 
-        # ---- 2. 定点验证（重新开一次 mem，按 off 直接读）----
         off_index = {}
         for mi, c in art.items():
             for k, off in c:
@@ -251,13 +271,11 @@ def main():
             print('[%d/%d] 定点读挂了: %s' % (r, rounds, e), flush=True)
 
         info = ('stride=%d fi=%d offs=%s' % best_info[:3]) if best_info else '未校准'
-        print('[%d/%d] pid=%d segs=%d ArtMethod=%d 候选off=%d 新增命中=%d 累计=%d | %s act=%s' %
-              (r, rounds, pid, len(segs), len(rec), len(off_index), cur, len(hits), info,
-               acts[(ai - 1) % len(acts)].split('/')[-1] if acts else '-'), flush=True)
+        print('[%d/%d] pid=%d segs=%d ArtMethod=%d 候选off=%d 新增命中=%d 累计=%d | %s' %
+              (r, rounds, pid, len(segs), len(rec), len(off_index), cur, len(hits), info), flush=True)
         if r < rounds:
             time.sleep(gap)
 
-    # ---- 写出 ----
     with open(os.path.join(out, 'artmethods.tsv'), 'w') as f:
         f.write('method_idx\tfield_off_pairs\n')
         for mi in sorted(art):
