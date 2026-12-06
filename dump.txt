@@ -1,0 +1,5 @@
+******Application******
+on.dev.stub.StubApp
+io.xmbz.virtualapp.VApp
+
+******AppComponentFactory******
